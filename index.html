@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pitch Detector</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body {
+            font-family: 'Inter', system-ui, -apple-system, sans-serif;
+            background-color: #0f172a;
+            color: white;
+            overflow: hidden;
+        }
+        .glow {
+            text-shadow: 0 0 10px rgba(56, 189, 248, 0.5);
+        }
+    </style>
+</head>
+<body class="flex flex-col items-center justify-center min-h-screen relative">
+
+    <!-- Background visualizer canvas -->
+    <canvas id="waveform" class="absolute inset-0 w-full h-full opacity-30 z-0"></canvas>
+
+    <!-- Main Content -->
+    <div class="z-10 flex flex-col items-center gap-8 p-6 w-full max-w-md bg-slate-800/80 backdrop-blur-md rounded-2xl shadow-2xl border border-slate-700">
+        
+        <div class="text-center">
+            <h1 class="text-2xl font-bold text-slate-200 mb-1">Pitch Detector</h1>
+            <p class="text-slate-400 text-sm">Sing, hum, or whistle</p>
+        </div>
+
+        <!-- Frequency Display -->
+        <div class="flex flex-col items-center justify-center w-48 h-48 rounded-full border-4 border-sky-500 bg-slate-900 shadow-[0_0_20px_rgba(14,165,233,0.3)] transition-all duration-200" id="indicator">
+            <div id="note" class="text-6xl font-black text-white glow">--</div>
+            <div id="hz" class="text-xl text-sky-400 font-mono mt-2">0 Hz</div>
+        </div>
+
+        <!-- Feedback Text -->
+        <div id="status" class="h-6 text-slate-300 font-medium">Click Start to begin</div>
+
+        <!-- Controls -->
+        <button id="startBtn" class="px-8 py-3 bg-sky-500 hover:bg-sky-400 text-white font-bold rounded-full transition-all transform hover:scale-105 active:scale-95 shadow-lg flex items-center gap-2">
+            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
+            </svg>
+            Start Microphone
+        </button>
+    </div>
+
+    <script>
+        // DOM Elements
+        const startBtn = document.getElementById('startBtn');
+        const noteElem = document.getElementById('note');
+        const hzElem = document.getElementById('hz');
+        const statusElem = document.getElementById('status');
+        const indicator = document.getElementById('indicator');
+        const canvas = document.getElementById('waveform');
+        const ctx = canvas.getContext('2d');
+
+        // Audio Context Variables
+        let audioContext = null;
+        let analyser = null;
+        let mediaStreamSource = null;
+        let isRunning = false;
+        
+        // Configuration
+        const BUFLEN = 2048;
+        const buf = new Float32Array(BUFLEN);
+        
+        // Note Strings
+        const noteStrings = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        startBtn.addEventListener('click', toggleMic);
+
+        async function toggleMic() {
+            if (isRunning) return;
+
+            try {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    audio: {
+                        echoCancellation: true,
+                        autoGainControl: true,
+                        noiseSuppression: true 
+                    } 
+                });
+
+                isRunning = true;
+                startBtn.textContent = "Listening...";
+                startBtn.classList.add('bg-rose-500', 'hover:bg-rose-400');
+                startBtn.classList.remove('bg-sky-500', 'hover:bg-sky-400');
+                statusElem.textContent = "Listening for audio...";
+
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = 2048;
+                
+                mediaStreamSource = audioContext.createMediaStreamSource(stream);
+                
+                // Add Gain Node to boost microphone signal
+                const gainNode = audioContext.createGain();
+                gainNode.gain.value = 2.5; // Boost signal by 2.5x
+                mediaStreamSource.connect(gainNode);
+                gainNode.connect(analyser);
+
+                updatePitch();
+                drawWaveform();
+
+            } catch (err) {
+                console.error(err);
+                statusElem.textContent = "Error accessing microphone.";
+                statusElem.classList.add("text-red-400");
+            }
+        }
+
+        // --- Improved Pitch Detection (Autocorrelation) ---
+        function autoCorrelate(buf, sampleRate) {
+            let size = buf.length;
+            let rms = 0;
+
+            // 1. RMS (Root Mean Square) for signal strength
+            for (let i = 0; i < size; i++) {
+                const val = buf[i];
+                rms += val * val;
+            }
+            rms = Math.sqrt(rms / size);
+
+            // Lowered RMS threshold (was 0.01)
+            if (rms < 0.005) return -1;
+
+            // 2. Trim buffer to minimize start/end errors
+            let r1 = 0, r2 = size - 1;
+            // Lowered trim threshold significantly (was 0.2)
+            const threshold = 0.02; 
+            
+            for (let i = 0; i < size / 2; i++) {
+                if (Math.abs(buf[i]) < threshold) { r1 = i; } else { break; }
+            }
+            for (let i = 1; i < size / 2; i++) {
+                if (Math.abs(buf[size - i]) < threshold) { r2 = size - i; } else { break; }
+            }
+            
+            buf = buf.slice(r1, r2);
+            size = buf.length;
+
+            // 3. Autocorrelation
+            const c = new Array(size).fill(0);
+            for (let i = 0; i < size; i++) {
+                for (let j = 0; j < size - i; j++) {
+                    c[i] = c[i] + buf[j] * buf[j + i];
+                }
+            }
+
+            // 4. Find the first valid peak
+            let d = 0;
+            // Skip the initial peak at offset 0 (which is always the max energy)
+            while (c[d] > c[d + 1]) d++;
+            
+            let maxval = -1, maxpos = -1;
+            for (let i = d; i < size; i++) {
+                if (c[i] > maxval) {
+                    maxval = c[i];
+                    maxpos = i;
+                }
+            }
+            
+            let T0 = maxpos;
+
+            // CRITICAL FIX:
+            // If T0 is very small (e.g. 1), the frequency is huge (48000Hz).
+            // This is just noise at the sample rate.
+            // 48000 / 5000Hz = ~9.6 samples.
+            // We ignore any lag smaller than 10 samples (frequencies > 4800Hz).
+            if (T0 < 10) return -1;
+
+            // 5. Parabolic interpolation
+            let x1 = c[T0];
+            let x0 = c[T0 - 1];
+            let x2 = c[T0 + 1];
+            let a = (x0 + x2 - 2 * x1) / 2;
+            let b = (x2 - x0) / 2;
+            if (a) T0 = T0 - b / (2 * a);
+
+            return sampleRate / T0;
+        }
+
+        function noteFromPitch(frequency) {
+            const noteNum = 12 * (Math.log(frequency / 440) / Math.log(2));
+            return Math.round(noteNum) + 69;
+        }
+
+        function frequencyFromNoteNumber(note) {
+            return 440 * Math.pow(2, (note - 69) / 12);
+        }
+
+        function centsOffFromPitch(frequency, note) {
+            return Math.floor(1200 * Math.log(frequency / frequencyFromNoteNumber(note)) / Math.log(2));
+        }
+
+        function updatePitch() {
+            analyser.getFloatTimeDomainData(buf);
+            const ac = autoCorrelate(buf, audioContext.sampleRate);
+
+            if (ac === -1) {
+                // No clear signal
+                indicator.classList.remove('border-green-500', 'border-yellow-500');
+                indicator.classList.add('border-sky-500');
+                noteElem.innerText = "--";
+                hzElem.innerText = "Listening...";
+                statusElem.innerText = "Sing or whistle...";
+                statusElem.classList.remove('text-green-400', 'text-yellow-400');
+                statusElem.classList.add('text-slate-300');
+            } else {
+                const pitch = ac;
+                const note = noteFromPitch(pitch);
+                const noteName = noteStrings[note % 12];
+                const detune = centsOffFromPitch(pitch, note);
+                
+                noteElem.innerText = noteName;
+                hzElem.innerText = Math.round(pitch) + " Hz";
+
+                // Visual Feedback
+                if (Math.abs(detune) < 10) {
+                    // In tune
+                    indicator.classList.remove('border-sky-500', 'border-yellow-500');
+                    indicator.classList.add('border-green-500');
+                    statusElem.innerText = "Perfect Pitch";
+                    statusElem.classList.remove('text-slate-300', 'text-yellow-400');
+                    statusElem.classList.add('text-green-400');
+                } else {
+                    // Out of tune
+                    indicator.classList.remove('border-green-500');
+                    indicator.classList.add('border-yellow-500');
+                    statusElem.innerText = detune < 0 ? "Flat ♭" : "Sharp ♯";
+                    statusElem.classList.remove('text-green-400', 'text-slate-300');
+                    statusElem.classList.add('text-yellow-400');
+                }
+            }
+
+            if (isRunning) {
+                requestAnimationFrame(updatePitch);
+            }
+        }
+
+        function drawWaveform() {
+            if (!analyser) return;
+
+            analyser.getFloatTimeDomainData(buf);
+
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#38bdf8';
+            ctx.beginPath();
+
+            const sliceWidth = canvas.width / BUFLEN;
+            let x = 0;
+
+            for (let i = 0; i < BUFLEN; i++) {
+                const v = buf[i] * 5;
+                const y = (canvas.height / 2) + (v * (canvas.height / 4));
+
+                if (i === 0) {
+                    ctx.moveTo(x, y);
+                } else {
+                    ctx.lineTo(x, y);
+                }
+
+                x += sliceWidth;
+            }
+
+            ctx.lineTo(canvas.width, canvas.height / 2);
+            ctx.stroke();
+
+            if (isRunning) {
+                requestAnimationFrame(drawWaveform);
+            }
+        }
+    </script>
+</body>
+</html>
